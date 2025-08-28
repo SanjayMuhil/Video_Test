@@ -1,0 +1,27 @@
+{
+  "camera": {
+    "device_id": 0,
+    "width": 640,
+    "height": 480,
+    "fps": 30
+  },
+  "detection": {
+    "face_confidence": 0.5,
+    "attention_threshold": 0.3,
+    "alert_cooldown": 5
+  },
+  "database": {
+    "path": "proctoring.db",
+    "backup_interval": 3600
+  },
+  "recording": {
+    "enabled": true,
+    "format": "mp4",
+    "quality": "high"
+  },
+  "alerts": {
+    "email_notifications": false,
+    "sound_alerts": true,
+    "log_level": "INFO"
+  }
+}

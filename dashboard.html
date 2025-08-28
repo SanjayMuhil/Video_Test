@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Proctoring Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+    <h1>AI Proctoring Dashboard</h1>
+    
+    <div id="live-sessions">
+        <h2>Active Sessions</h2>
+        <div id="sessions-list"></div>
+    </div>
+    
+    <div id="analytics">
+        <h2>Analytics</h2>
+        <canvas id="alertsChart"></canvas>
+    </div>
+    
+    <script>
+        // Auto-refresh live sessions
+        setInterval(updateLiveSessions, 5000);
+        
+        function updateLiveSessions() {
+            fetch('/api/live-sessions')
+                .then(response => response.json())
+                .then(data => {
+                    const container = document.getElementById('sessions-list');
+                    container.innerHTML = data.map(session => 
+                        `<div class="session">
+                            ${session[1]} - Started: ${session[2]}
+                        </div>`
+                    ).join('');
+                });
+        }
+        
+        updateLiveSessions();
+    </script>
+</body>
+</html>
