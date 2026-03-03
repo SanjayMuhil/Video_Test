@@ -1,1274 +1,911 @@
-#!/usr/bin/env python3
-"""
-AI-Powered Proctoring System
-Complete Python implementation with face detection, eye tracking, voice analysis, and reporting
-"""
-
 import cv2
 import numpy as np
 import mediapipe as mp
-import threading
-import queue
-import json
 import time
+import json
 import os
-import sqlite3
 from datetime import datetime
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-import librosa
-import scipy.signal
-from sklearn.cluster import DBSCAN
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-import pygame
-import warnings
-warnings.filterwarnings("ignore")
+import argparse
+import sys
 
-class DatabaseManager:
-    """Handles all database operations for the proctoring system"""
-    
-    def __init__(self, db_path="proctoring.db"):
-        self.db_path = db_path
-        self.init_database()
-    
-    def init_database(self):
-        """Initialize database with required tables"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        # Sessions table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                candidate_name TEXT NOT NULL,
-                start_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                end_time TIMESTAMP,
-                duration INTEGER,
-                status TEXT DEFAULT 'active',
-                video_path TEXT,
-                total_alerts INTEGER DEFAULT 0
-            )
-        ''')
-        
-        # Alerts table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS alerts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id INTEGER,
-                alert_type TEXT NOT NULL,
-                severity TEXT NOT NULL,
-                message TEXT NOT NULL,
-                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                metadata TEXT,
-                FOREIGN KEY (session_id) REFERENCES sessions (id)
-            )
-        ''')
-        
-        # Detection results table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS detection_results (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id INTEGER,
-                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                face_count INTEGER,
-                eye_gaze_direction TEXT,
-                head_pose TEXT,
-                attention_score REAL,
-                noise_level REAL,
-                voice_activity BOOLEAN,
-                FOREIGN KEY (session_id) REFERENCES sessions (id)
-            )
-        ''')
-        
-        conn.commit()
-        conn.close()
-    
-    def create_session(self, candidate_name):
-        """Create a new proctoring session"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO sessions (candidate_name) VALUES (?)",
-            (candidate_name,)
-        )
-        session_id = cursor.lastrowid
-        conn.commit()
-        conn.close()
-        return session_id
-    
-    def add_alert(self, session_id, alert_type, severity, message, metadata=None):
-        """Add an alert to the database"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute('''
-            INSERT INTO alerts (session_id, alert_type, severity, message, metadata)
-            VALUES (?, ?, ?, ?, ?)
-        ''', (session_id, alert_type, severity, message, json.dumps(metadata) if metadata else None))
-        conn.commit()
-        conn.close()
-    
-    def add_detection_result(self, session_id, face_count, eye_gaze, head_pose, 
-                           attention_score, noise_level, voice_activity):
-        """Add detection results to database"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute('''
-            INSERT INTO detection_results 
-            (session_id, face_count, eye_gaze_direction, head_pose, attention_score, noise_level, voice_activity)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        ''', (session_id, face_count, eye_gaze, head_pose, attention_score, noise_level, voice_activity))
-        conn.commit()
-        conn.close()
-    
-    def end_session(self, session_id):
-        """End a proctoring session"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        # Update session end time and calculate duration
-        cursor.execute('''
-            UPDATE sessions 
-            SET end_time = CURRENT_TIMESTAMP,
-                status = 'completed',
-                duration = (julianday(CURRENT_TIMESTAMP) - julianday(start_time)) * 24 * 60 * 60
-            WHERE id = ?
-        ''', (session_id,))
-        
-        # Update total alerts count
-        cursor.execute('''
-            UPDATE sessions 
-            SET total_alerts = (SELECT COUNT(*) FROM alerts WHERE session_id = ?)
-            WHERE id = ?
-        ''', (session_id, session_id))
-        
-        conn.commit()
-        conn.close()
-
-class FaceDetectionSystem:
-    """Advanced face detection and analysis using MediaPipe"""
+class FaceDetectionAnalyzer:
+    """Advanced face detection and analysis system without GUI"""
     
     def __init__(self):
+        # Initialize MediaPipe components
         self.mp_face_mesh = mp.solutions.face_mesh
         self.mp_face_detection = mp.solutions.face_detection
         self.mp_drawing = mp.solutions.drawing_utils
+        
         self.face_mesh = self.mp_face_mesh.FaceMesh(
             static_image_mode=False,
-            max_num_faces=5,
+            max_num_faces=5,  # Detect up to 5 faces
             refine_landmarks=True,
-            min_detection_confidence=0.5,
+            min_detection_confidence=0.7,
             min_tracking_confidence=0.5
         )
+        
         self.face_detection = self.mp_face_detection.FaceDetection(
-            model_selection=0, min_detection_confidence=0.5
+            model_selection=1,
+            min_detection_confidence=0.7
         )
         
-        # Eye landmark indices
+        # Eye landmark indices for eye tracking
         self.LEFT_EYE_LANDMARKS = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398]
         self.RIGHT_EYE_LANDMARKS = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246]
         
-        # Head pose estimation points
-        self.FACE_3D_POINTS = np.array([
-            (0.0, 0.0, 0.0),          # Nose tip
-            (0.0, -330.0, -65.0),     # Chin
-            (-225.0, 170.0, -135.0),  # Left eye left corner
-            (225.0, 170.0, -135.0),   # Right eye right corner
-            (-150.0, -150.0, -125.0), # Left mouth corner
-            (150.0, -150.0, -125.0)   # Right mouth corner
-        ])
-        
-    def detect_faces(self, image):
-        """Detect faces and return count with bounding boxes"""
-        rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        results = self.face_detection.process(rgb_image)
-        
-        faces = []
-        if results.detections:
-            for detection in results.detections:
-                bboxC = detection.location_data.relative_bounding_box
-                h, w, _ = image.shape
-                bbox = int(bboxC.xmin * w), int(bboxC.ymin * h), \
-                       int(bboxC.width * w), int(bboxC.height * h)
-                confidence = detection.score[0]
-                faces.append({
-                    'bbox': bbox,
-                    'confidence': confidence
-                })
-        
-        return len(faces), faces
+        # Analysis results storage
+        self.analysis_results = []
+        self.session_stats = {
+            'total_frames': 0,
+            'faces_detected_frames': 0,
+            'multiple_faces_frames': 0,
+            'no_face_frames': 0,
+            'max_faces_in_frame': 0,
+            'total_faces_detected': 0,
+            'eye_tracking_successful_frames': 0,
+            'average_face_confidence': 0,
+            'average_attention_score': 0
+        }
     
-    def analyze_eye_gaze(self, image):
-        """Analyze eye gaze direction and attention level"""
-        rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        results = self.face_mesh.process(rgb_image)
+    def analyze_frame(self, frame):
+        """Comprehensive frame analysis"""
+        frame_result = {
+            'timestamp': time.time(),
+            'faces': [],
+            'face_count': 0,
+            'eye_tracking_data': [],
+            'frame_quality': self._assess_frame_quality(frame),
+            'alerts': []
+        }
         
-        if not results.multi_face_landmarks:
-            return "no_face", 0.0
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w, _ = frame.shape
         
-        landmarks = results.multi_face_landmarks[0]
-        h, w, _ = image.shape
+        # Face detection
+        detection_results = self.face_detection.process(rgb_frame)
+        mesh_results = self.face_mesh.process(rgb_frame)
         
-        # Get eye landmarks
-        left_eye_points = [(landmarks.landmark[i].x * w, landmarks.landmark[i].y * h) 
-                          for i in self.LEFT_EYE_LANDMARKS]
-        right_eye_points = [(landmarks.landmark[i].x * w, landmarks.landmark[i].y * h) 
-                           for i in self.RIGHT_EYE_LANDMARKS]
+        if detection_results.detections:
+            frame_result['face_count'] = len(detection_results.detections)
+            
+            for i, detection in enumerate(detection_results.detections):
+                face_data = self._analyze_single_face(detection, mesh_results, i, w, h, frame)
+                frame_result['faces'].append(face_data)
+                
+                # Extract eye tracking data
+                if face_data.get('eye_tracking'):
+                    frame_result['eye_tracking_data'].append(face_data['eye_tracking'])
         
-        # Calculate eye aspect ratio (EAR)
-        left_ear = self.calculate_ear(left_eye_points)
-        right_ear = self.calculate_ear(right_eye_points)
-        avg_ear = (left_ear + right_ear) / 2.0
+        # Generate alerts based on analysis
+        frame_result['alerts'] = self._generate_frame_alerts(frame_result)
         
-        # Determine gaze direction (simplified)
-        nose_tip = landmarks.landmark[1]
-        left_eye_center = np.mean(left_eye_points, axis=0)
-        right_eye_center = np.mean(right_eye_points, axis=0)
+        # Update session statistics
+        self._update_session_stats(frame_result)
         
-        eye_center = (left_eye_center + right_eye_center) / 2
-        nose_pos = (nose_tip.x * w, nose_tip.y * h)
-        
-        # Calculate horizontal deviation
-        horizontal_deviation = (nose_pos[0] - eye_center[0]) / w
-        
-        if abs(horizontal_deviation) < 0.02:
-            gaze_direction = "center"
-        elif horizontal_deviation < -0.02:
-            gaze_direction = "left"
-        else:
-            gaze_direction = "right"
-        
-        # Attention score based on EAR and gaze stability
-        attention_score = min(1.0, avg_ear * 5.0) if avg_ear > 0.15 else 0.0
-        
-        return gaze_direction, attention_score
+        return frame_result
     
-    def calculate_ear(self, eye_points):
-        """Calculate Eye Aspect Ratio"""
-        if len(eye_points) < 6:
-            return 0.0
-        
-        # Vertical distances
-        A = np.linalg.norm(np.array(eye_points[1]) - np.array(eye_points[5]))
-        B = np.linalg.norm(np.array(eye_points[2]) - np.array(eye_points[4]))
-        
-        # Horizontal distance
-        C = np.linalg.norm(np.array(eye_points[0]) - np.array(eye_points[3]))
-        
-        if C == 0:
-            return 0.0
-        
-        ear = (A + B) / (2.0 * C)
-        return ear
-    
-    def estimate_head_pose(self, image):
-        """Estimate head pose using facial landmarks"""
-        rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        results = self.face_mesh.process(rgb_image)
-        
-        if not results.multi_face_landmarks:
-            return "unknown", (0, 0, 0)
-        
-        landmarks = results.multi_face_landmarks[0]
-        h, w, _ = image.shape
-        
-        # 2D image points
-        image_points = np.array([
-            (landmarks.landmark[1].x * w, landmarks.landmark[1].y * h),     # Nose tip
-            (landmarks.landmark[152].x * w, landmarks.landmark[152].y * h), # Chin
-            (landmarks.landmark[226].x * w, landmarks.landmark[226].y * h), # Left eye left corner
-            (landmarks.landmark[446].x * w, landmarks.landmark[446].y * h), # Right eye right corner
-            (landmarks.landmark[57].x * w, landmarks.landmark[57].y * h),   # Left mouth corner
-            (landmarks.landmark[287].x * w, landmarks.landmark[287].y * h)  # Right mouth corner
-        ], dtype="double")
-        
-        # Camera matrix
-        focal_length = w
-        center = (w/2, h/2)
-        camera_matrix = np.array([
-            [focal_length, 0, center[0]],
-            [0, focal_length, center[1]],
-            [0, 0, 1]
-        ], dtype="double")
-        
-        # Distortion coefficients
-        dist_coeffs = np.zeros((4, 1))
-        
-        # Solve PnP
-        (success, rotation_vector, translation_vector) = cv2.solvePnP(
-            self.FACE_3D_POINTS, image_points, camera_matrix, dist_coeffs, 
-            flags=cv2.SOLVEPNP_ITERATIVE
+    def _analyze_single_face(self, detection, mesh_results, face_index, w, h, frame):
+        """Detailed analysis of a single face"""
+        # Bounding box
+        bboxC = detection.location_data.relative_bounding_box
+        bbox = (
+            int(bboxC.xmin * w),
+            int(bboxC.ymin * h),
+            int(bboxC.width * w),
+            int(bboxC.height * h)
         )
         
-        if success:
-            # Convert rotation vector to angles
-            rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
-            angles, _, _, _, _, _ = cv2.RQDecomp3x3(rotation_matrix)
-            
-            x_angle, y_angle, z_angle = angles[0] * 180 / np.pi, angles[1] * 180 / np.pi, angles[2] * 180 / np.pi
-            
-            # Determine head pose
-            if abs(y_angle) > 20:
-                pose = "turned_away"
-            elif abs(x_angle) > 15:
-                pose = "tilted"
-            else:
-                pose = "forward"
-            
-            return pose, (x_angle, y_angle, z_angle)
+        confidence = detection.score[0]
         
-        return "unknown", (0, 0, 0)
-
-class AudioAnalysisSystem:
-    """Advanced audio analysis for voice detection and background noise analysis"""
+        face_data = {
+            'face_id': face_index,
+            'bbox': bbox,
+            'confidence': float(confidence),
+            'center_x': bbox[0] + bbox[2] // 2,
+            'center_y': bbox[1] + bbox[3] // 2,
+            'area': bbox[2] * bbox[3],
+            'position_score': self._calculate_position_score(bbox, w, h)
+        }
+        
+        # Advanced analysis with mesh landmarks
+        if mesh_results.multi_face_landmarks and face_index < len(mesh_results.multi_face_landmarks):
+            landmarks = mesh_results.multi_face_landmarks[face_index]
+            
+            # Eye tracking analysis
+            eye_analysis = self._perform_eye_tracking(landmarks, w, h)
+            face_data['eye_tracking'] = eye_analysis
+            
+            # Head pose estimation
+            head_pose = self._estimate_head_pose(landmarks, w, h)
+            face_data['head_pose'] = head_pose
+            
+            # Attention scoring
+            face_data['attention_score'] = self._calculate_attention_score(face_data)
+            
+            # Facial feature analysis
+            face_data['facial_features'] = self._analyze_facial_features(landmarks, w, h)
+        
+        return face_data
     
-    def __init__(self, sample_rate=44100, chunk_size=1024):
-        self.sample_rate = sample_rate
-        self.chunk_size = chunk_size
-        self.audio_buffer = []
-        pygame.mixer.init(frequency=sample_rate, size=-16, channels=2, buffer=chunk_size)
-        
-    def analyze_audio_file(self, audio_file_path):
-        """Analyze uploaded audio file for voice activity and speaker detection"""
+    def _perform_eye_tracking(self, landmarks, w, h):
+        """Comprehensive eye tracking analysis"""
         try:
-            # Load audio file
-            audio, sr = librosa.load(audio_file_path, sr=self.sample_rate)
+            # Extract eye coordinates
+            left_eye_points = [(landmarks.landmark[i].x * w, landmarks.landmark[i].y * h) 
+                              for i in self.LEFT_EYE_LANDMARKS]
+            right_eye_points = [(landmarks.landmark[i].x * w, landmarks.landmark[i].y * h) 
+                               for i in self.RIGHT_EYE_LANDMARKS]
             
-            # Voice Activity Detection
-            voice_activity = self.detect_voice_activity(audio, sr)
+            # Calculate Eye Aspect Ratios
+            left_ear = self._calculate_ear(left_eye_points)
+            right_ear = self._calculate_ear(right_eye_points)
+            avg_ear = (left_ear + right_ear) / 2.0
             
-            # Background noise analysis
-            noise_level = self.analyze_background_noise(audio)
+            # Eye state classification
+            eye_state = "open" if avg_ear > 0.25 else "closed" if avg_ear < 0.15 else "partially_closed"
             
-            # Speaker diarization (simplified)
-            speaker_segments = self.detect_multiple_speakers(audio, sr)
+            # Gaze direction estimation
+            gaze_direction = self._estimate_gaze_direction(landmarks, w, h)
             
-            # Audio quality metrics
-            quality_metrics = self.calculate_audio_quality(audio, sr)
+            # Eye tracking quality assessment
+            tracking_quality = self._assess_eye_tracking_quality(left_eye_points, right_eye_points)
             
             return {
-                'voice_activity': voice_activity,
-                'noise_level': noise_level,
-                'speaker_count': len(speaker_segments),
-                'speaker_segments': speaker_segments,
-                'quality_metrics': quality_metrics,
-                'duration': len(audio) / sr
+                'left_ear': float(left_ear),
+                'right_ear': float(right_ear),
+                'average_ear': float(avg_ear),
+                'eye_state': eye_state,
+                'gaze_direction': gaze_direction,
+                'tracking_quality': tracking_quality,
+                'eye_symmetry': abs(left_ear - right_ear),
+                'successful_tracking': tracking_quality > 0.7
             }
-            
         except Exception as e:
-            print(f"Audio analysis error: {e}")
-            return None
+            return {
+                'error': f"Eye tracking failed: {str(e)}",
+                'successful_tracking': False
+            }
     
-    def detect_voice_activity(self, audio, sr):
-        """Detect voice activity in audio signal"""
-        # Calculate short-time energy
-        frame_length = int(0.025 * sr)  # 25ms frames
-        hop_length = int(0.010 * sr)    # 10ms hop
+    def _calculate_ear(self, eye_points):
+        """Calculate Eye Aspect Ratio"""
+        if len(eye_points) < 6:
+            return 0.3
         
-        # Calculate energy
-        energy = np.array([
-            sum(abs(audio[i:i+frame_length]**2))
-            for i in range(0, len(audio), hop_length)
-        ])
-        
-        # Voice activity detection threshold
-        energy_threshold = np.mean(energy) * 0.1
-        voice_frames = energy > energy_threshold
-        
-        # Calculate voice activity percentage
-        voice_activity_ratio = np.sum(voice_frames) / len(voice_frames)
+        try:
+            # Vertical distances
+            A = np.linalg.norm(np.array(eye_points[1]) - np.array(eye_points[5]))
+            B = np.linalg.norm(np.array(eye_points[2]) - np.array(eye_points[4]))
+            
+            # Horizontal distance
+            C = np.linalg.norm(np.array(eye_points[0]) - np.array(eye_points[3]))
+            
+            if C == 0:
+                return 0.3
+            
+            ear = (A + B) / (2.0 * C)
+            return max(0.0, min(1.0, ear))
+        except:
+            return 0.3
+    
+    def _estimate_gaze_direction(self, landmarks, w, h):
+        """Estimate gaze direction"""
+        try:
+            nose_tip = landmarks.landmark[1]
+            left_eye_center = landmarks.landmark[33]
+            right_eye_center = landmarks.landmark[263]
+            
+            eye_center_x = (left_eye_center.x + right_eye_center.x) / 2
+            horizontal_deviation = nose_tip.x - eye_center_x
+            
+            if abs(horizontal_deviation) < 0.015:
+                return 'center'
+            elif horizontal_deviation < -0.03:
+                return 'looking_right'
+            elif horizontal_deviation > 0.03:
+                return 'looking_left'
+            else:
+                return 'slightly_off_center'
+        except:
+            return 'unknown'
+    
+    def _estimate_head_pose(self, landmarks, w, h):
+        """Estimate head pose angles"""
+        try:
+            # 3D model points (approximate)
+            model_points = np.array([
+                (0.0, 0.0, 0.0),          # Nose tip
+                (0.0, -330.0, -65.0),     # Chin
+                (-225.0, 170.0, -135.0),  # Left eye left corner
+                (225.0, 170.0, -135.0),   # Right eye right corner
+            ], dtype=np.float64)
+            
+            # 2D image points
+            image_points = np.array([
+                (landmarks.landmark[1].x * w, landmarks.landmark[1].y * h),     # Nose tip
+                (landmarks.landmark[152].x * w, landmarks.landmark[152].y * h), # Chin
+                (landmarks.landmark[226].x * w, landmarks.landmark[226].y * h), # Left eye corner
+                (landmarks.landmark[446].x * w, landmarks.landmark[446].y * h)  # Right eye corner
+            ], dtype=np.float64)
+            
+            # Camera matrix
+            focal_length = w
+            center = (w/2, h/2)
+            camera_matrix = np.array([
+                [focal_length, 0, center[0]],
+                [0, focal_length, center[1]],
+                [0, 0, 1]
+            ], dtype=np.float64)
+            
+            dist_coeffs = np.zeros((4, 1))
+            
+            success, rotation_vector, _ = cv2.solvePnP(
+                model_points, image_points, camera_matrix, dist_coeffs
+            )
+            
+            if success:
+                rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
+                angles, _, _, _, _, _ = cv2.RQDecomp3x3(rotation_matrix)
+                
+                return {
+                    'yaw': float(angles[1]),    # Left-right rotation
+                    'pitch': float(angles[0]),  # Up-down rotation
+                    'roll': float(angles[2]),   # Tilt rotation
+                    'pose_quality': 'good' if abs(angles[1]) < 20 and abs(angles[0]) < 15 else 'poor'
+                }
+        except:
+            pass
         
         return {
-            'voice_activity_ratio': voice_activity_ratio,
-            'total_voice_time': np.sum(voice_frames) * hop_length / sr,
-            'is_voice_detected': voice_activity_ratio > 0.1
+            'yaw': 0, 'pitch': 0, 'roll': 0,
+            'pose_quality': 'failed'
         }
     
-    def analyze_background_noise(self, audio):
-        """Analyze background noise level"""
-        # Calculate noise floor (bottom 10th percentile)
-        noise_floor = np.percentile(np.abs(audio), 10)
+    def _analyze_facial_features(self, landmarks, w, h):
+        """Analyze facial features for additional insights"""
+        try:
+            # Mouth analysis
+            mouth_landmarks = [78, 81, 13, 311, 308, 324, 318]
+            mouth_points = [(landmarks.landmark[i].x * w, landmarks.landmark[i].y * h) 
+                           for i in mouth_landmarks]
+            
+            if len(mouth_points) >= 4:
+                mouth_height = abs(mouth_points[3][1] - mouth_points[1][1])
+                mouth_width = abs(mouth_points[0][0] - mouth_points[2][0])
+                mouth_ratio = mouth_height / mouth_width if mouth_width > 0 else 0
+                mouth_state = 'open' if mouth_ratio > 0.03 else 'closed'
+            else:
+                mouth_ratio = 0
+                mouth_state = 'unknown'
+            
+            return {
+                'mouth_ratio': float(mouth_ratio),
+                'mouth_state': mouth_state
+            }
+        except:
+            return {'mouth_ratio': 0, 'mouth_state': 'unknown'}
+    
+    def _calculate_attention_score(self, face_data):
+        """Calculate comprehensive attention score"""
+        score = 1.0
         
-        # Calculate signal-to-noise ratio
-        signal_power = np.mean(audio**2)
-        noise_power = noise_floor**2
-        snr = 10 * np.log10(signal_power / noise_power) if noise_power > 0 else float('inf')
+        # Face detection confidence
+        score *= face_data.get('confidence', 0.5)
         
-        # Spectral analysis for noise characteristics
-        n_fft = 2048
-        stft = librosa.stft(audio, n_fft=n_fft)
-        magnitude = np.abs(stft)
+        # Position score (centered faces get higher scores)
+        score *= face_data.get('position_score', 0.5)
         
-        # Detect consistent background noise
-        noise_consistency = np.std(np.mean(magnitude, axis=1))
+        # Eye tracking quality
+        eye_tracking = face_data.get('eye_tracking', {})
+        if eye_tracking.get('successful_tracking'):
+            if eye_tracking['eye_state'] == 'open':
+                score *= 1.0
+            elif eye_tracking['eye_state'] == 'partially_closed':
+                score *= 0.7
+            else:
+                score *= 0.3
+            
+            # Gaze direction bonus
+            if eye_tracking['gaze_direction'] == 'center':
+                score *= 1.0
+            elif eye_tracking['gaze_direction'] in ['slightly_off_center']:
+                score *= 0.8
+            else:
+                score *= 0.6
+        else:
+            score *= 0.5
+        
+        # Head pose bonus
+        head_pose = face_data.get('head_pose', {})
+        if head_pose.get('pose_quality') == 'good':
+            score *= 1.0
+        else:
+            score *= 0.7
+        
+        return max(0.0, min(1.0, score))
+    
+    def _calculate_position_score(self, bbox, w, h):
+        """Calculate how well positioned the face is in frame"""
+        face_center_x = bbox[0] + bbox[2] // 2
+        face_center_y = bbox[1] + bbox[3] // 2
+        
+        # Distance from center
+        center_distance = np.sqrt((face_center_x - w//2)**2 + (face_center_y - h//2)**2)
+        max_distance = np.sqrt((w//2)**2 + (h//2)**2)
+        
+        position_score = 1.0 - (center_distance / max_distance)
+        return max(0.0, min(1.0, position_score))
+    
+    def _assess_frame_quality(self, frame):
+        """Assess frame quality for analysis"""
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        
+        # Calculate sharpness using Laplacian variance
+        laplacian_var = cv2.Laplacian(gray, cv2.CV_64F).var()
+        
+        # Calculate brightness
+        brightness = np.mean(gray)
+        
+        # Quality assessment
+        if laplacian_var > 500 and 50 < brightness < 200:
+            quality = 'excellent'
+        elif laplacian_var > 200 and 30 < brightness < 220:
+            quality = 'good'
+        elif laplacian_var > 100:
+            quality = 'fair'
+        else:
+            quality = 'poor'
         
         return {
-            'noise_floor': float(noise_floor),
-            'snr_db': float(snr),
-            'noise_consistency': float(noise_consistency),
-            'has_background_noise': noise_floor > 0.01
+            'sharpness_score': float(laplacian_var),
+            'brightness_score': float(brightness),
+            'overall_quality': quality
         }
     
-    def detect_multiple_speakers(self, audio, sr):
-        """Simplified speaker diarization"""
-        # Extract MFCC features
-        mfcc = librosa.feature.mfcc(y=audio, sr=sr, n_mfcc=13)
+    def _assess_eye_tracking_quality(self, left_eye_points, right_eye_points):
+        """Assess quality of eye tracking"""
+        try:
+            # Check if we have enough points
+            if len(left_eye_points) < 6 or len(right_eye_points) < 6:
+                return 0.0
+            
+            # Calculate eye point spread (better tracking = more spread points)
+            left_spread = np.std([p[0] for p in left_eye_points]) + np.std([p[1] for p in left_eye_points])
+            right_spread = np.std([p[0] for p in right_eye_points]) + np.std([p[1] for p in right_eye_points])
+            
+            avg_spread = (left_spread + right_spread) / 2
+            
+            # Normalize to 0-1 scale
+            quality = min(1.0, avg_spread / 10.0)
+            return quality
+        except:
+            return 0.0
+    
+    def _generate_frame_alerts(self, frame_result):
+        """Generate alerts based on frame analysis"""
+        alerts = []
         
-        # Segment audio into chunks
-        segment_length = sr * 2  # 2-second segments
-        segments = []
+        face_count = frame_result['face_count']
         
-        for i in range(0, len(audio), segment_length):
-            segment = audio[i:i+segment_length]
-            if len(segment) >= sr:  # At least 1 second
-                segment_mfcc = librosa.feature.mfcc(y=segment, sr=sr, n_mfcc=13)
-                segments.append(np.mean(segment_mfcc, axis=1))
-        
-        if len(segments) < 2:
-            return [{'start': 0, 'end': len(audio)/sr, 'speaker': 1}]
-        
-        # Clustering for speaker identification
-        segments = np.array(segments)
-        clustering = DBSCAN(eps=0.5, min_samples=1).fit(segments)
-        
-        # Create speaker segments
-        speaker_segments = []
-        for i, label in enumerate(clustering.labels_):
-            start_time = i * 2
-            end_time = min((i + 1) * 2, len(audio) / sr)
-            speaker_segments.append({
-                'start': start_time,
-                'end': end_time,
-                'speaker': label + 1
+        if face_count == 0:
+            alerts.append({
+                'type': 'no_face_detected',
+                'severity': 'high',
+                'message': 'No face detected in frame'
+            })
+        elif face_count > 1:
+            alerts.append({
+                'type': 'multiple_faces_detected',
+                'severity': 'critical',
+                'message': f'Multiple faces detected: {face_count} faces'
             })
         
-        return speaker_segments
+        # Check individual face alerts
+        for face in frame_result['faces']:
+            if face.get('attention_score', 0) < 0.3:
+                alerts.append({
+                    'type': 'low_attention',
+                    'severity': 'medium',
+                    'message': f'Low attention score: {face["attention_score"]:.3f}'
+                })
+            
+            eye_tracking = face.get('eye_tracking', {})
+            if not eye_tracking.get('successful_tracking'):
+                alerts.append({
+                    'type': 'eye_tracking_failed',
+                    'severity': 'medium',
+                    'message': 'Eye tracking failed for detected face'
+                })
+            elif eye_tracking.get('gaze_direction') not in ['center', 'slightly_off_center']:
+                alerts.append({
+                    'type': 'gaze_away',
+                    'severity': 'medium',
+                    'message': f'Looking away: {eye_tracking["gaze_direction"]}'
+                })
+        
+        return alerts
     
-    def calculate_audio_quality(self, audio, sr):
-        """Calculate audio quality metrics"""
-        # Dynamic range
-        dynamic_range = np.max(audio) - np.min(audio)
+    def _update_session_stats(self, frame_result):
+        """Update session statistics"""
+        self.session_stats['total_frames'] += 1
         
-        # Zero crossing rate
-        zcr = librosa.feature.zero_crossing_rate(audio)[0]
-        avg_zcr = np.mean(zcr)
+        face_count = frame_result['face_count']
+        if face_count > 0:
+            self.session_stats['faces_detected_frames'] += 1
+            self.session_stats['total_faces_detected'] += face_count
+            
+            if face_count > 1:
+                self.session_stats['multiple_faces_frames'] += 1
+            
+            if face_count > self.session_stats['max_faces_in_frame']:
+                self.session_stats['max_faces_in_frame'] = face_count
+        else:
+            self.session_stats['no_face_frames'] += 1
         
-        # Spectral centroid
-        spectral_centroid = librosa.feature.spectral_centroid(y=audio, sr=sr)[0]
-        avg_spectral_centroid = np.mean(spectral_centroid)
+        # Eye tracking success rate
+        successful_eye_tracking = any(
+            face.get('eye_tracking', {}).get('successful_tracking', False) 
+            for face in frame_result['faces']
+        )
+        if successful_eye_tracking:
+            self.session_stats['eye_tracking_successful_frames'] += 1
         
-        return {
-            'dynamic_range': float(dynamic_range),
-            'zero_crossing_rate': float(avg_zcr),
-            'spectral_centroid': float(avg_spectral_centroid),
-            'quality_score': min(1.0, dynamic_range * 2)  # Simplified quality score
-        }
-
-class VideoAnalysisSystem:
-    """Video analysis for uploaded video files"""
+        # Average calculations
+        if frame_result['faces']:
+            face_confidences = [face['confidence'] for face in frame_result['faces']]
+            attention_scores = [face.get('attention_score', 0) for face in frame_result['faces']]
+            
+            self.session_stats['average_face_confidence'] = (
+                (self.session_stats['average_face_confidence'] * (self.session_stats['total_frames'] - 1) + 
+                 np.mean(face_confidences)) / self.session_stats['total_frames']
+            )
+            
+            self.session_stats['average_attention_score'] = (
+                (self.session_stats['average_attention_score'] * (self.session_stats['total_frames'] - 1) + 
+                 np.mean(attention_scores)) / self.session_stats['total_frames']
+            )
     
-    def __init__(self):
-        self.face_detector = FaceDetectionSystem()
-        self.audio_analyzer = AudioAnalysisSystem()
-    
-    def analyze_video_file(self, video_path, progress_callback=None):
-        """Comprehensive video analysis"""
-        cap = cv2.VideoCapture(video_path)
+    def analyze_camera_live(self, duration_seconds=30, camera_index=0):
+        """Analyze live camera feed"""
+        print(f"Starting live camera analysis for {duration_seconds} seconds...")
+        print(f"Using camera index: {camera_index}")
         
+        cap = cv2.VideoCapture(camera_index)
         if not cap.isOpened():
+            print(f"Error: Could not open camera {camera_index}")
             return None
         
-        # Video properties
+        start_time = time.time()
+        frame_count = 0
+        
+        try:
+            while (time.time() - start_time) < duration_seconds:
+                ret, frame = cap.read()
+                if not ret:
+                    print("Failed to capture frame")
+                    continue
+                
+                # Analyze frame
+                result = self.analyze_frame(frame)
+                self.analysis_results.append(result)
+                
+                frame_count += 1
+                
+                # Print progress
+                elapsed = time.time() - start_time
+                if frame_count % 30 == 0:  # Print every 30 frames
+                    print(f"Progress: {elapsed:.1f}s / {duration_seconds}s - Frames processed: {frame_count}")
+        
+        except KeyboardInterrupt:
+            print("\nAnalysis interrupted by user")
+        
+        finally:
+            cap.release()
+        
+        print(f"\nAnalysis completed. Processed {frame_count} frames in {time.time() - start_time:.2f} seconds")
+        return self.analysis_results
+    
+    def analyze_video_file(self, video_path):
+        """Analyze video file"""
+        if not os.path.exists(video_path):
+            print(f"Error: Video file not found: {video_path}")
+            return None
+        
+        print(f"Analyzing video file: {video_path}")
+        
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            print("Error: Could not open video file")
+            return None
+        
+        # Get video properties
         fps = cap.get(cv2.CAP_PROP_FPS)
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         duration = total_frames / fps if fps > 0 else 0
         
-        # Analysis results
-        results = {
-            'video_info': {
-                'fps': fps,
-                'total_frames': total_frames,
-                'duration': duration
-            },
-            'face_analysis': [],
-            'violations': [],
-            'summary': {}
-        }
+        print(f"Video properties: {total_frames} frames, {fps:.2f} FPS, {duration:.2f}s duration")
         
         frame_count = 0
-        violation_count = 0
         
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            
-            # Analyze every 30th frame (1 FPS analysis)
-            if frame_count % int(fps) == 0:
-                # Face detection
-                face_count, faces = self.face_detector.detect_faces(frame)
-                
-                # Eye gaze analysis
-                gaze_direction, attention_score = self.face_detector.analyze_eye_gaze(frame)
-                
-                # Head pose estimation
-                head_pose, pose_angles = self.face_detector.estimate_head_pose(frame)
-                
-                # Record analysis
-                frame_analysis = {
-                    'timestamp': frame_count / fps,
-                    'face_count': face_count,
-                    'gaze_direction': gaze_direction,
-                    'head_pose': head_pose,
-                    'attention_score': attention_score,
-                    'pose_angles': pose_angles
-                }
-                
-                results['face_analysis'].append(frame_analysis)
-                
-                # Check for violations
-                if face_count == 0:
-                    violation_count += 1
-                    results['violations'].append({
-                        'type': 'no_face',
-                        'timestamp': frame_count / fps,
-                        'severity': 'high',
-                        'description': 'No face detected - candidate may be away'
-                    })
-                elif face_count > 1:
-                    violation_count += 1
-                    results['violations'].append({
-                        'type': 'multiple_faces',
-                        'timestamp': frame_count / fps,
-                        'severity': 'high',
-                        'description': f'Multiple faces detected ({face_count})'
-                    })
-                
-                if gaze_direction != 'center' and attention_score < 0.5:
-                    violation_count += 1
-                    results['violations'].append({
-                        'type': 'attention',
-                        'timestamp': frame_count / fps,
-                        'severity': 'medium',
-                        'description': f'Low attention - looking {gaze_direction}'
-                    })
-                
-                if head_pose == 'turned_away':
-                    violation_count += 1
-                    results['violations'].append({
-                        'type': 'head_pose',
-                        'timestamp': frame_count / fps,
-                        'severity': 'high',
-                        'description': 'Head turned away from camera'
-                    })
-            
-            frame_count += 1
-            
-            # Progress callback
-            if progress_callback:
-                progress = (frame_count / total_frames) * 100
-                progress_callback(progress)
-        
-        cap.release()
-        
-        # Generate summary
-        results['summary'] = {
-            'total_violations': violation_count,
-            'violation_rate': violation_count / (total_frames / fps) * 60,  # violations per minute
-            'avg_attention_score': np.mean([f['attention_score'] for f in results['face_analysis']]),
-            'face_detection_rate': np.mean([1 if f['face_count'] > 0 else 0 for f in results['face_analysis']]) * 100
-        }
-        
-        return results
-
-class ProctoringGUI:
-    """Main GUI application for the proctoring system"""
-    
-    def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("AI Proctoring System")
-        self.root.geometry("1200x800")
-        
-        # Initialize systems
-        self.db_manager = DatabaseManager()
-        self.face_detector = FaceDetectionSystem()
-        self.audio_analyzer = AudioAnalysisSystem()
-        self.video_analyzer = VideoAnalysisSystem()
-        
-        # State variables
-        self.current_session_id = None
-        self.is_monitoring = False
-        self.camera_thread = None
-        self.cap = None
-        
-        self.setup_gui()
-        
-    def setup_gui(self):
-        """Setup the GUI interface"""
-        # Main notebook for tabs
-        notebook = ttk.Notebook(self.root)
-        notebook.pack(fill="both", expand=True, padx=10, pady=10)
-        
-        # Live Monitoring Tab
-        self.monitoring_frame = ttk.Frame(notebook)
-        notebook.add(self.monitoring_frame, text="Live Monitoring")
-        self.setup_monitoring_tab()
-        
-        # Video Analysis Tab
-        self.analysis_frame = ttk.Frame(notebook)
-        notebook.add(self.analysis_frame, text="Video Analysis")
-        self.setup_analysis_tab()
-        
-        # Reports Tab
-        self.reports_frame = ttk.Frame(notebook)
-        notebook.add(self.reports_frame, text="Reports")
-        self.setup_reports_tab()
-        
-    def setup_monitoring_tab(self):
-        """Setup live monitoring interface"""
-        # Control panel
-        control_frame = ttk.Frame(self.monitoring_frame)
-        control_frame.pack(fill="x", padx=5, pady=5)
-        
-        # Candidate name
-        ttk.Label(control_frame, text="Candidate Name:").pack(side="left")
-        self.candidate_name_var = tk.StringVar()
-        ttk.Entry(control_frame, textvariable=self.candidate_name_var, width=20).pack(side="left", padx=5)
-        
-        # Start/Stop buttons
-        self.start_btn = ttk.Button(control_frame, text="Start Monitoring", command=self.start_monitoring)
-        self.start_btn.pack(side="left", padx=5)
-        
-        self.stop_btn = ttk.Button(control_frame, text="Stop Monitoring", command=self.stop_monitoring, state="disabled")
-        self.stop_btn.pack(side="left", padx=5)
-        
-        # Video display frame
-        video_frame = ttk.Frame(self.monitoring_frame)
-        video_frame.pack(fill="both", expand=True, padx=5, pady=5)
-        
-        # Video canvas
-        self.video_canvas = tk.Canvas(video_frame, bg="black", width=640, height=480)
-        self.video_canvas.pack(side="left", padx=5)
-        
-        # Status panel
-        status_frame = ttk.Frame(video_frame)
-        status_frame.pack(side="right", fill="y", padx=5)
-        
-        ttk.Label(status_frame, text="Detection Status", font=("Arial", 12, "bold")).pack()
-        
-        # Status indicators
-        self.status_vars = {
-            'face_count': tk.StringVar(value="Face Count: 0"),
-            'gaze_direction': tk.StringVar(value="Gaze: Unknown"),
-            'head_pose': tk.StringVar(value="Head Pose: Unknown"),
-            'attention_score': tk.StringVar(value="Attention: 0%"),
-            'alerts_count': tk.StringVar(value="Alerts: 0")
-        }
-        
-        for var in self.status_vars.values():
-            ttk.Label(status_frame, textvariable=var).pack(anchor="w", pady=2)
-        
-        # Alerts display
-        ttk.Label(status_frame, text="Recent Alerts", font=("Arial", 10, "bold")).pack(pady=(10, 5))
-        
-        self.alerts_listbox = tk.Listbox(status_frame, height=10, width=30)
-        self.alerts_listbox.pack(fill="both", expand=True)
-        
-        scrollbar = ttk.Scrollbar(status_frame, orient="vertical", command=self.alerts_listbox.yview)
-        scrollbar.pack(side="right", fill="y")
-        self.alerts_listbox.configure(yscrollcommand=scrollbar.set)
-    
-    def setup_analysis_tab(self):
-        """Setup video analysis interface"""
-        # File selection
-        file_frame = ttk.Frame(self.analysis_frame)
-        file_frame.pack(fill="x", padx=5, pady=5)
-        
-        ttk.Label(file_frame, text="Select Video File:").pack(side="left")
-        self.video_path_var = tk.StringVar()
-        ttk.Entry(file_frame, textvariable=self.video_path_var, width=50).pack(side="left", padx=5)
-        
-        ttk.Button(file_frame, text="Browse", command=self.browse_video_file).pack(side="left", padx=5)
-        ttk.Button(file_frame, text="Analyze Video", command=self.analyze_video).pack(side="left", padx=5)
-        
-        # Progress bar
-        self.progress_var = tk.DoubleVar()
-        self.progress_bar = ttk.Progressbar(self.analysis_frame, variable=self.progress_var, maximum=100)
-        self.progress_bar.pack(fill="x", padx=5, pady=5)
-        
-        # Results display
-        results_frame = ttk.Frame(self.analysis_frame)
-        results_frame.pack(fill="both", expand=True, padx=5, pady=5)
-        
-        self.results_text = tk.Text(results_frame, wrap="word")
-        self.results_text.pack(side="left", fill="both", expand=True)
-        
-        results_scrollbar = ttk.Scrollbar(results_frame, orient="vertical", command=self.results_text.yview)
-        results_scrollbar.pack(side="right", fill="y")
-        self.results_text.configure(yscrollcommand=results_scrollbar.set)
-    
-    def setup_reports_tab(self):
-        """Setup reports interface"""
-        # Session selection
-        session_frame = ttk.Frame(self.reports_frame)
-        session_frame.pack(fill="x", padx=5, pady=5)
-        
-        ttk.Label(session_frame, text="Select Session:").pack(side="left")
-        self.session_var = tk.StringVar()
-        self.session_combo = ttk.Combobox(session_frame, textvariable=self.session_var, width=30)
-        self.session_combo.pack(side="left", padx=5)
-        
-        ttk.Button(session_frame, text="Refresh", command=self.refresh_sessions).pack(side="left", padx=5)
-        ttk.Button(session_frame, text="Generate Report", command=self.generate_report).pack(side="left", padx=5)
-        
-        # Report display
-        self.report_text = tk.Text(self.reports_frame, wrap="word")
-        self.report_text.pack(fill="both", expand=True, padx=5, pady=5)
-        
-        report_scrollbar = ttk.Scrollbar(self.reports_frame, orient="vertical", command=self.report_text.yview)
-        report_scrollbar.pack(side="right", fill="y")
-        self.report_text.configure(yscrollcommand=report_scrollbar.set)
-        
-        # Initialize session list
-        self.refresh_sessions()
-    
-    def start_monitoring(self):
-        """Start live monitoring session"""
-        candidate_name = self.candidate_name_var.get().strip()
-        if not candidate_name:
-            messagebox.showerror("Error", "Please enter candidate name")
-            return
-        
-        # Create new session
-        self.current_session_id = self.db_manager.create_session(candidate_name)
-        
-        # Initialize camera
-        self.cap = cv2.VideoCapture(0)
-        if not self.cap.isOpened():
-            messagebox.showerror("Error", "Could not open camera")
-            return
-        
-        self.is_monitoring = True
-        self.start_btn.config(state="disabled")
-        self.stop_btn.config(state="normal")
-        
-        # Start monitoring thread
-        self.camera_thread = threading.Thread(target=self.monitoring_loop)
-        self.camera_thread.daemon = True
-        self.camera_thread.start()
-        
-        messagebox.showinfo("Success", f"Monitoring started for {candidate_name}")
-    
-    def stop_monitoring(self):
-        """Stop live monitoring session"""
-        self.is_monitoring = False
-        
-        if self.cap:
-            self.cap.release()
-        
-        if self.current_session_id:
-            self.db_manager.end_session(self.current_session_id)
-        
-        self.start_btn.config(state="normal")
-        self.stop_btn.config(state="disabled")
-        
-        messagebox.showinfo("Success", "Monitoring session ended")
-    
-    def monitoring_loop(self):
-        """Main monitoring loop"""
-        alert_count = 0
-        
-        while self.is_monitoring:
-            ret, frame = self.cap.read()
-            if not ret:
-                continue
-            
-            try:
-                # Face detection
-                face_count, faces = self.face_detector.detect_faces(frame)
-                
-                # Eye gaze analysis
-                gaze_direction, attention_score = self.face_detector.analyze_eye_gaze(frame)
-                
-                # Head pose estimation
-                head_pose, pose_angles = self.face_detector.estimate_head_pose(frame)
-                
-                # Update status display
-                self.root.after(0, self.update_status_display, 
-                              face_count, gaze_direction, head_pose, attention_score, alert_count)
-                
-                # Store detection results
-                self.db_manager.add_detection_result(
-                    self.current_session_id, face_count, gaze_direction, 
-                    head_pose, attention_score, 0.0, True
-                )
-                
-                # Check for violations and generate alerts
-                alerts = self.check_violations(face_count, gaze_direction, head_pose, attention_score)
-                
-                for alert in alerts:
-                    alert_count += 1
-                    self.db_manager.add_alert(
-                        self.current_session_id, alert['type'], 
-                        alert['severity'], alert['message']
-                    )
-                    self.root.after(0, self.add_alert_to_display, alert)
-                
-                # Draw detection results on frame
-                annotated_frame = self.draw_annotations(frame, faces, gaze_direction, head_pose)
-                
-                # Display frame
-                self.root.after(0, self.update_video_display, annotated_frame)
-                
-            except Exception as e:
-                print(f"Monitoring error: {e}")
-            
-            time.sleep(0.1)  # 10 FPS processing
-    
-    def check_violations(self, face_count, gaze_direction, head_pose, attention_score):
-        """Check for proctoring violations"""
-        alerts = []
-        current_time = datetime.now().strftime("%H:%M:%S")
-        
-        if face_count == 0:
-            alerts.append({
-                'type': 'no_face',
-                'severity': 'high',
-                'message': f'{current_time} - No face detected',
-                'timestamp': current_time
-            })
-        elif face_count > 1:
-            alerts.append({
-                'type': 'multiple_faces',
-                'severity': 'high',
-                'message': f'{current_time} - Multiple faces detected ({face_count})',
-                'timestamp': current_time
-            })
-        
-        if gaze_direction != 'center' and attention_score < 0.3:
-            alerts.append({
-                'type': 'attention',
-                'severity': 'medium',
-                'message': f'{current_time} - Low attention, looking {gaze_direction}',
-                'timestamp': current_time
-            })
-        
-        if head_pose == 'turned_away':
-            alerts.append({
-                'type': 'head_pose',
-                'severity': 'high',
-                'message': f'{current_time} - Head turned away from camera',
-                'timestamp': current_time
-            })
-        
-        return alerts
-    
-    def update_status_display(self, face_count, gaze_direction, head_pose, attention_score, alert_count):
-        """Update status display in GUI"""
-        self.status_vars['face_count'].set(f"Face Count: {face_count}")
-        self.status_vars['gaze_direction'].set(f"Gaze: {gaze_direction}")
-        self.status_vars['head_pose'].set(f"Head Pose: {head_pose}")
-        self.status_vars['attention_score'].set(f"Attention: {int(attention_score*100)}%")
-        self.status_vars['alerts_count'].set(f"Alerts: {alert_count}")
-    
-    def add_alert_to_display(self, alert):
-        """Add alert to the alerts listbox"""
-        alert_text = f"[{alert['severity'].upper()}] {alert['message']}"
-        self.alerts_listbox.insert(0, alert_text)
-        
-        # Keep only last 50 alerts
-        if self.alerts_listbox.size() > 50:
-            self.alerts_listbox.delete(50, tk.END)
-        
-        # Color coding
-        if alert['severity'] == 'high':
-            self.alerts_listbox.itemconfig(0, {'fg': 'red'})
-        elif alert['severity'] == 'medium':
-            self.alerts_listbox.itemconfig(0, {'fg': 'orange'})
-    
-    def draw_annotations(self, frame, faces, gaze_direction, head_pose):
-        """Draw detection annotations on frame"""
-        annotated_frame = frame.copy()
-        
-        # Draw face bounding boxes
-        for face in faces:
-            x, y, w, h = face['bbox']
-            confidence = face['confidence']
-            
-            # Draw bounding box
-            cv2.rectangle(annotated_frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
-            
-            # Draw confidence
-            cv2.putText(annotated_frame, f"Face: {confidence:.2f}", 
-                       (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-        
-        # Draw status text
-        cv2.putText(annotated_frame, f"Gaze: {gaze_direction}", 
-                   (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        cv2.putText(annotated_frame, f"Pose: {head_pose}", 
-                   (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        
-        return annotated_frame
-    
-    def update_video_display(self, frame):
-        """Update video display in GUI"""
-        # Convert frame to PhotoImage
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame_resized = cv2.resize(frame_rgb, (640, 480))
-        
-        from PIL import Image, ImageTk
-        image = Image.fromarray(frame_resized)
-        photo = ImageTk.PhotoImage(image=image)
-        
-        # Update canvas
-        self.video_canvas.delete("all")
-        self.video_canvas.create_image(320, 240, image=photo)
-        self.video_canvas.image = photo  # Keep a reference
-    
-    def browse_video_file(self):
-        """Browse for video file"""
-        file_path = filedialog.askopenfilename(
-            title="Select Video File",
-            filetypes=[("Video files", "*.mp4 *.avi *.mov *.mkv"), ("All files", "*.*")]
-        )
-        if file_path:
-            self.video_path_var.set(file_path)
-    
-    def analyze_video(self):
-        """Analyze uploaded video file"""
-        video_path = self.video_path_var.get()
-        if not video_path or not os.path.exists(video_path):
-            messagebox.showerror("Error", "Please select a valid video file")
-            return
-        
-        self.results_text.delete(1.0, tk.END)
-        self.results_text.insert(tk.END, "Analyzing video, please wait...\n")
-        self.root.update()
-        
-        # Start analysis in thread to prevent GUI freezing
-        analysis_thread = threading.Thread(target=self.run_video_analysis, args=(video_path,))
-        analysis_thread.daemon = True
-        analysis_thread.start()
-    
-    def run_video_analysis(self, video_path):
-        """Run video analysis in separate thread"""
         try:
-            # Progress callback
-            def progress_callback(progress):
-                self.root.after(0, lambda: self.progress_var.set(progress))
-            
-            # Analyze video
-            results = self.video_analyzer.analyze_video_file(video_path, progress_callback)
-            
-            if results:
-                # Format results for display
-                report = self.format_video_analysis_results(results)
-                self.root.after(0, self.display_video_results, report)
-            else:
-                self.root.after(0, lambda: messagebox.showerror("Error", "Video analysis failed"))
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
                 
-        except Exception as e:
-            self.root.after(0, lambda: messagebox.showerror("Error", f"Analysis error: {e}"))
+                # Analyze every nth frame to speed up processing
+                if frame_count % max(1, int(fps // 2)) == 0:  # Analyze 2 frames per second
+                    result = self.analyze_frame(frame)
+                    result['video_timestamp'] = frame_count / fps
+                    self.analysis_results.append(result)
+                
+                frame_count += 1
+                
+                # Progress update
+                if frame_count % int(fps * 10) == 0:  # Every 10 seconds
+                    progress = (frame_count / total_frames) * 100
+                    print(f"Progress: {progress:.1f}% - {frame_count}/{total_frames} frames")
+        
+        except KeyboardInterrupt:
+            print("\nAnalysis interrupted by user")
+        
         finally:
-            self.root.after(0, lambda: self.progress_var.set(0))
+            cap.release()
+        
+        print(f"Analysis completed. Processed {len(self.analysis_results)} analysis points")
+        return self.analysis_results
     
-    def format_video_analysis_results(self, results):
-        """Format video analysis results for display"""
+    def generate_comprehensive_report(self):
+        """Generate comprehensive analysis report"""
+        if not self.analysis_results:
+            return "No analysis data available"
+        
         report = []
-        report.append("=" * 60)
-        report.append("VIDEO ANALYSIS REPORT")
-        report.append("=" * 60)
+        report.append("=" * 80)
+        report.append("COMPREHENSIVE FACE DETECTION & EYE TRACKING ANALYSIS REPORT")
+        report.append("=" * 80)
         report.append("")
         
-        # Video information
-        video_info = results['video_info']
-        report.append("VIDEO INFORMATION:")
-        report.append(f"Duration: {video_info['duration']:.2f} seconds")
-        report.append(f"FPS: {video_info['fps']:.2f}")
-        report.append(f"Total Frames: {video_info['total_frames']}")
+        # Session Overview
+        report.append("SESSION OVERVIEW:")
+        report.append("-" * 40)
+        report.append(f"Total Frames Analyzed: {self.session_stats['total_frames']:,}")
+        report.append(f"Frames with Faces Detected: {self.session_stats['faces_detected_frames']:,} "
+                     f"({self.session_stats['faces_detected_frames']/self.session_stats['total_frames']*100:.1f}%)")
+        report.append(f"Frames with No Faces: {self.session_stats['no_face_frames']:,} "
+                     f"({self.session_stats['no_face_frames']/self.session_stats['total_frames']*100:.1f}%)")
+        report.append(f"Frames with Multiple Faces: {self.session_stats['multiple_faces_frames']:,} "
+                     f"({self.session_stats['multiple_faces_frames']/self.session_stats['total_frames']*100:.1f}%)")
+        report.append(f"Maximum Faces in Single Frame: {self.session_stats['max_faces_in_frame']}")
+        report.append(f"Total Faces Detected: {self.session_stats['total_faces_detected']:,}")
         report.append("")
         
-        # Summary
-        summary = results['summary']
-        report.append("ANALYSIS SUMMARY:")
-        report.append(f"Total Violations: {summary['total_violations']}")
-        report.append(f"Violation Rate: {summary['violation_rate']:.2f} per minute")
-        report.append(f"Average Attention Score: {summary['avg_attention_score']:.2f}")
-        report.append(f"Face Detection Rate: {summary['face_detection_rate']:.1f}%")
+        # Detection Quality Metrics
+        report.append("DETECTION QUALITY METRICS:")
+        report.append("-" * 40)
+        report.append(f"Average Face Detection Confidence: {self.session_stats['average_face_confidence']:.3f}")
+        report.append(f"Average Attention Score: {self.session_stats['average_attention_score']:.3f}")
+        report.append(f"Eye Tracking Success Rate: "
+                     f"{self.session_stats['eye_tracking_successful_frames']/self.session_stats['total_frames']*100:.1f}%")
         report.append("")
         
-        # Violations breakdown
-        if results['violations']:
-            report.append("VIOLATIONS DETECTED:")
-            report.append("-" * 40)
+        # Eye Tracking Analysis
+        eye_tracking_data = []
+        gaze_directions = {}
+        eye_states = {}
+        
+        for result in self.analysis_results:
+            for face in result['faces']:
+                eye_data = face.get('eye_tracking', {})
+                if eye_data.get('successful_tracking'):
+                    eye_tracking_data.append(eye_data)
+                    
+                    gaze_dir = eye_data.get('gaze_direction', 'unknown')
+                    gaze_directions[gaze_dir] = gaze_directions.get(gaze_dir, 0) + 1
+                    
+                    eye_state = eye_data.get('eye_state', 'unknown')
+                    eye_states[eye_state] = eye_states.get(eye_state, 0) + 1
+        
+        report.append("EYE TRACKING ANALYSIS:")
+        report.append("-" * 40)
+        if eye_tracking_data:
+            avg_left_ear = np.mean([data['left_ear'] for data in eye_tracking_data])
+            avg_right_ear = np.mean([data['right_ear'] for data in eye_tracking_data])
+            avg_ear = np.mean([data['average_ear'] for data in eye_tracking_data])
             
-            violation_types = {}
-            for violation in results['violations']:
-                v_type = violation['type']
-                if v_type not in violation_types:
-                    violation_types[v_type] = []
-                violation_types[v_type].append(violation)
+            report.append(f"Average Eye Aspect Ratio: {avg_ear:.3f}")
+            report.append(f"Left Eye Average EAR: {avg_left_ear:.3f}")
+            report.append(f"Right Eye Average EAR: {avg_right_ear:.3f}")
+            report.append("")
             
-            for v_type, violations in violation_types.items():
-                report.append(f"\n{v_type.upper().replace('_', ' ')} ({len(violations)} occurrences):")
-                for violation in violations[:10]:  # Show first 10
-                    timestamp = violation['timestamp']
-                    mins, secs = divmod(int(timestamp), 60)
-                    report.append(f"  [{mins:02d}:{secs:02d}] {violation['description']}")
+            report.append("Gaze Direction Distribution:")
+            for gaze_dir, count in sorted(gaze_directions.items()):
+                percentage = (count / len(eye_tracking_data)) * 100
+                report.append(f"  {gaze_dir.replace('_', ' ').title()}: {count} ({percentage:.1f}%)")
+            report.append("")
+            
+            report.append("Eye State Distribution:")
+            for eye_state, count in sorted(eye_states.items()):
+                percentage = (count / len(eye_tracking_data)) * 100
+                report.append(f"  {eye_state.replace('_', ' ').title()}: {count} ({percentage:.1f}%)")
+        else:
+            report.append("No successful eye tracking data available")
+        report.append("")
+        
+        # Multiple Face Detection Analysis
+        report.append("MULTIPLE FACE DETECTION ANALYSIS:")
+        report.append("-" * 40)
+        
+        face_count_distribution = {}
+        for result in self.analysis_results:
+            count = result['face_count']
+            face_count_distribution[count] = face_count_distribution.get(count, 0) + 1
+        
+        for count, frames in sorted(face_count_distribution.items()):
+            percentage = (frames / len(self.analysis_results)) * 100
+            if count == 0:
+                report.append(f"0 Faces: {frames} frames ({percentage:.1f}%)")
+            elif count == 1:
+                report.append(f"1 Face: {frames} frames ({percentage:.1f}%)")
+            else:
+                report.append(f"{count} Faces: {frames} frames ({percentage:.1f}%) [MULTIPLE FACES]")
+        report.append("")
+        
+        # Alert Summary
+        all_alerts = []
+        for result in self.analysis_results:
+            all_alerts.extend(result.get('alerts', []))
+        
+        report.append("ALERT SUMMARY:")
+        report.append("-" * 40)
+        report.append(f"Total Alerts Generated: {len(all_alerts)}")
+        
+        if all_alerts:
+            alert_types = {}
+            alert_severities = {}
+            
+            for alert in all_alerts:
+                alert_type = alert['type']
+                alert_types[alert_type] = alert_types.get(alert_type, 0) + 1
                 
-                if len(violations) > 10:
-                    report.append(f"  ... and {len(violations) - 10} more")
-        else:
-            report.append("No violations detected in the video.")
-        
-        return "\n".join(report)
-    
-    def display_video_results(self, report):
-        """Display video analysis results"""
-        self.results_text.delete(1.0, tk.END)
-        self.results_text.insert(tk.END, report)
-    
-    def refresh_sessions(self):
-        """Refresh session list for reports"""
-        conn = sqlite3.connect(self.db_manager.db_path)
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, candidate_name, start_time, status, total_alerts 
-            FROM sessions 
-            ORDER BY start_time DESC
-        """)
-        sessions = cursor.fetchall()
-        conn.close()
-        
-        session_list = []
-        for session in sessions:
-            session_id, name, start_time, status, alerts = session
-            session_text = f"{session_id} - {name} ({start_time}) [{status}] - {alerts} alerts"
-            session_list.append(session_text)
-        
-        self.session_combo['values'] = session_list
-    
-    def generate_report(self):
-        """Generate detailed report for selected session"""
-        selected_session = self.session_var.get()
-        if not selected_session:
-            messagebox.showerror("Error", "Please select a session")
-            return
-        
-        # Extract session ID
-        session_id = int(selected_session.split(' - ')[0])
-        
-        # Generate report
-        report = self.create_session_report(session_id)
-        
-        # Display report
-        self.report_text.delete(1.0, tk.END)
-        self.report_text.insert(tk.END, report)
-    
-    def create_session_report(self, session_id):
-        """Create detailed session report"""
-        conn = sqlite3.connect(self.db_manager.db_path)
-        cursor = conn.cursor()
-        
-        # Get session info
-        cursor.execute("SELECT * FROM sessions WHERE id = ?", (session_id,))
-        session = cursor.fetchone()
-        
-        # Get alerts
-        cursor.execute("""
-            SELECT alert_type, severity, message, timestamp 
-            FROM alerts 
-            WHERE session_id = ? 
-            ORDER BY timestamp
-        """, (session_id,))
-        alerts = cursor.fetchall()
-        
-        # Get detection results
-        cursor.execute("""
-            SELECT face_count, eye_gaze_direction, head_pose, attention_score, timestamp
-            FROM detection_results 
-            WHERE session_id = ? 
-            ORDER BY timestamp
-        """, (session_id,))
-        detections = cursor.fetchall()
-        
-        conn.close()
-        
-        # Format report
-        report = []
-        report.append("=" * 70)
-        report.append("PROCTORING SESSION REPORT")
-        report.append("=" * 70)
+                severity = alert['severity']
+                alert_severities[severity] = alert_severities.get(severity, 0) + 1
+            
+            report.append("")
+            report.append("Alert Types:")
+            for alert_type, count in sorted(alert_types.items()):
+                percentage = (count / len(all_alerts)) * 100
+                report.append(f"  {alert_type.replace('_', ' ').title()}: {count} ({percentage:.1f}%)")
+            
+            report.append("")
+            report.append("Alert Severities:")
+            for severity, count in sorted(alert_severities.items()):
+                percentage = (count / len(all_alerts)) * 100
+                report.append(f"  {severity.title()}: {count} ({percentage:.1f}%)")
         report.append("")
         
-        if session:
-            report.append("SESSION INFORMATION:")
-            report.append(f"Session ID: {session[0]}")
-            report.append(f"Candidate: {session[1]}")
-            report.append(f"Start Time: {session[2]}")
-            report.append(f"End Time: {session[3] if session[3] else 'Ongoing'}")
-            report.append(f"Duration: {session[4] if session[4] else 'N/A'} seconds")
-            report.append(f"Status: {session[5]}")
-            report.append(f"Total Alerts: {session[6]}")
+        # Frame Quality Analysis
+        frame_qualities = [result.get('frame_quality', {}).get('overall_quality', 'unknown') 
+                          for result in self.analysis_results]
+        quality_distribution = {}
+        for quality in frame_qualities:
+            quality_distribution[quality] = quality_distribution.get(quality, 0) + 1
+        
+        report.append("FRAME QUALITY ANALYSIS:")
+        report.append("-" * 40)
+        for quality, count in sorted(quality_distribution.items()):
+            percentage = (count / len(frame_qualities)) * 100
+            report.append(f"  {quality.title()}: {count} frames ({percentage:.1f}%)")
+        report.append("")
+        
+        # Detailed Timeline (sample)
+        report.append("DETAILED ANALYSIS TIMELINE (First 10 detections):")
+        report.append("-" * 40)
+        for i, result in enumerate(self.analysis_results[:10]):
+            timestamp = result.get('video_timestamp', result.get('timestamp', i))
+            face_count = result['face_count']
+            
+            if isinstance(timestamp, float):
+                if 'video_timestamp' in result:
+                    time_str = f"{int(timestamp//60):02d}:{int(timestamp%60):02d}"
+                else:
+                    time_str = f"Frame {i}"
+            else:
+                time_str = f"Frame {i}"
+            
+            report.append(f"[{time_str}] Faces: {face_count}")
+            
+            for j, face in enumerate(result.get('faces', [])):
+                confidence = face.get('confidence', 0)
+                attention = face.get('attention_score', 0)
+                eye_tracking = face.get('eye_tracking', {})
+                
+                report.append(f"  Face {j+1}: Confidence={confidence:.3f}, Attention={attention:.3f}")
+                
+                if eye_tracking.get('successful_tracking'):
+                    gaze = eye_tracking.get('gaze_direction', 'unknown')
+                    eye_state = eye_tracking.get('eye_state', 'unknown')
+                    report.append(f"    Eyes: {eye_state}, Gaze: {gaze}")
+                else:
+                    report.append(f"    Eyes: tracking failed")
+            
+            if result.get('alerts'):
+                report.append(f"  Alerts: {len(result['alerts'])}")
+                for alert in result['alerts']:
+                    report.append(f"    - {alert['severity'].upper()}: {alert['message']}")
+            
             report.append("")
         
-        # Alert summary
-        if alerts:
-            report.append("ALERT SUMMARY:")
-            alert_counts = {}
-            severity_counts = {'high': 0, 'medium': 0, 'low': 0}
-            
-            for alert in alerts:
-                alert_type, severity, message, timestamp = alert
-                alert_counts[alert_type] = alert_counts.get(alert_type, 0) + 1
-                severity_counts[severity] = severity_counts.get(severity, 0) + 1
-            
-            report.append("By Type:")
-            for alert_type, count in alert_counts.items():
-                report.append(f"  {alert_type.replace('_', ' ').title()}: {count}")
-            
-            report.append("\nBy Severity:")
-            for severity, count in severity_counts.items():
-                report.append(f"  {severity.title()}: {count}")
-            report.append("")
-            
-            # Recent alerts
-            report.append("RECENT ALERTS (Last 20):")
-            report.append("-" * 50)
-            for alert in alerts[-20:]:
-                alert_type, severity, message, timestamp = alert
-                report.append(f"[{severity.upper()}] {timestamp} - {message}")
+        # Summary and Recommendations
+        report.append("SUMMARY AND RECOMMENDATIONS:")
+        report.append("-" * 40)
+        
+        # Calculate key metrics for recommendations
+        face_detection_rate = (self.session_stats['faces_detected_frames'] / 
+                              self.session_stats['total_frames']) * 100
+        multiple_face_rate = (self.session_stats['multiple_faces_frames'] / 
+                             self.session_stats['total_frames']) * 100
+        eye_tracking_success = (self.session_stats['eye_tracking_successful_frames'] / 
+                               self.session_stats['total_frames']) * 100
+        
+        if face_detection_rate > 90:
+            report.append("✓ Excellent face detection rate - subject remained visible")
+        elif face_detection_rate > 70:
+            report.append("⚠ Good face detection rate - minor visibility issues")
         else:
-            report.append("No alerts recorded for this session.")
+            report.append("✗ Poor face detection rate - significant visibility problems")
         
-        # Detection statistics
-        if detections:
-            report.append("\nDETECTION STATISTICS:")
-            face_counts = [d[0] for d in detections]
-            attention_scores = [d[3] for d in detections if d[3] is not None]
-            
-            report.append(f"Average Face Count: {np.mean(face_counts):.2f}")
-            report.append(f"Face Detection Rate: {(sum(1 for f in face_counts if f > 0) / len(face_counts) * 100):.1f}%")
-            
-            if attention_scores:
-                report.append(f"Average Attention Score: {np.mean(attention_scores):.2f}")
-                report.append(f"Minimum Attention Score: {min(attention_scores):.2f}")
+        if multiple_face_rate > 10:
+            report.append("✗ High multiple face detection rate - potential unauthorized persons")
+        elif multiple_face_rate > 5:
+            report.append("⚠ Moderate multiple face detection - some unauthorized presence")
+        else:
+            report.append("✓ Low multiple face detection rate - minimal unauthorized presence")
         
-        report.append("\n" + "=" * 70)
-        report.append("End of Report")
+        if eye_tracking_success > 80:
+            report.append("✓ Excellent eye tracking performance")
+        elif eye_tracking_success > 60:
+            report.append("⚠ Good eye tracking performance")
+        else:
+            report.append("✗ Poor eye tracking performance - improve lighting/camera position")
+        
+        if self.session_stats['average_attention_score'] > 0.7:
+            report.append("✓ High average attention score - good engagement")
+        elif self.session_stats['average_attention_score'] > 0.5:
+            report.append("⚠ Moderate attention score - some distraction detected")
+        else:
+            report.append("✗ Low attention score - significant distraction or disengagement")
+        
+        report.append("")
+        report.append("=" * 80)
+        report.append(f"Report Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        report.append("=" * 80)
         
         return "\n".join(report)
     
-    def run(self):
-        """Run the GUI application"""
-        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
-        self.root.mainloop()
-    
-    def on_closing(self):
-        """Handle application closing"""
-        if self.is_monitoring:
-            self.stop_monitoring()
-        self.root.destroy()
-
-# Additional utility functions and classes
-
-class ReportGenerator:
-    """Generate detailed reports in various formats"""
-    
-    @staticmethod
-    def generate_pdf_report(session_data, output_path):
-        """Generate PDF report (requires reportlab)"""
-        try:
-            from reportlab.lib.pagesizes import letter
-            from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
-            from reportlab.lib.styles import getSampleStyleSheet
-            
-            doc = SimpleDocTemplate(output_path, pagesize=letter)
-            styles = getSampleStyleSheet()
-            story = []
-            
-            # Title
-            title = Paragraph("Proctoring Session Report", styles['Title'])
-            story.append(title)
-            story.append(Spacer(1, 12))
-            
-            # Content
-            content = Paragraph(session_data, styles['Normal'])
-            story.append(content)
-            
-            doc.build(story)
-            return True
-        except ImportError:
-            print("ReportLab not installed. Install with: pip install reportlab")
-            return False
-    
-    @staticmethod
-    def generate_csv_alerts(session_id, db_path, output_path):
-        """Export alerts to CSV format"""
-        import csv
+    def export_results_json(self, filename=None):
+        """Export analysis results to JSON file"""
+        if filename is None:
+            filename = f"face_analysis_results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
         
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT alert_type, severity, message, timestamp 
-            FROM alerts 
-            WHERE session_id = ? 
-            ORDER BY timestamp
-        """, (session_id,))
-        alerts = cursor.fetchall()
-        conn.close()
+        export_data = {
+            'session_stats': self.session_stats,
+            'analysis_results': self.analysis_results,
+            'export_timestamp': datetime.now().isoformat(),
+            'total_detections': len(self.analysis_results)
+        }
         
-        with open(output_path, 'w', newline='') as csvfile:
-            writer = csv.writer(csvfile)
-            writer.writerow(['Alert Type', 'Severity', 'Message', 'Timestamp'])
-            writer.writerows(alerts)
-
-def install_requirements():
-    """Install required Python packages"""
-    requirements = [
-        'opencv-python',
-        'mediapipe',
-        'numpy',
-        'librosa',
-        'scikit-learn',
-        'matplotlib',
-        'pygame',
-        'pillow',
-        'reportlab'  # Optional for PDF reports
-    ]
-    
-    print("Installing required packages...")
-    import subprocess
-    import sys
-    
-    for package in requirements:
         try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", package])
-            print(f"✓ {package} installed successfully")
-        except subprocess.CalledProcessError:
-            print(f"✗ Failed to install {package}")
+            with open(filename, 'w') as f:
+                json.dump(export_data, f, indent=2, default=str)
+            print(f"Results exported to: {filename}")
+            return filename
+        except Exception as e:
+            print(f"Error exporting results: {e}")
+            return None
+
 
 def main():
-    """Main function to run the proctoring system"""
-    print("AI Proctoring System")
-    print("===================")
+    """Main function to run face detection analysis"""
+    parser = argparse.ArgumentParser(description='Face Detection & Eye Tracking Analysis System')
+    parser.add_argument('--mode', choices=['camera', 'video'], default='camera',
+                       help='Analysis mode: camera (live) or video (file)')
+    parser.add_argument('--duration', type=int, default=30,
+                       help='Duration for camera analysis in seconds (default: 30)')
+    parser.add_argument('--camera', type=int, default=0,
+                       help='Camera index for live analysis (default: 0)')
+    parser.add_argument('--video', type=str,
+                       help='Path to video file for analysis')
+    parser.add_argument('--output', type=str,
+                       help='Output file path for report (optional)')
+    parser.add_argument('--export-json', action='store_true',
+                       help='Export results to JSON file')
     
-    # Check if running for the first time
-    if not os.path.exists("proctoring.db"):
-        print("First time setup detected.")
-        install_choice = input("Do you want to install required packages? (y/n): ")
-        if install_choice.lower() == 'y':
-            install_requirements()
+    args = parser.parse_args()
     
-    try:
-        # Create and run the GUI application
-        app = ProctoringGUI()
-        app.run()
-    except Exception as e:
-        print(f"Error starting application: {e}")
-        print("\nTroubleshooting:")
-        print("1. Make sure you have a camera connected")
-        print("2. Install required packages: pip install opencv-python mediapipe numpy librosa scikit-learn matplotlib pygame pillow")
-        print("3. Check that your Python version is 3.7 or higher")
+    print("Face Detection & Eye Tracking Analysis System")
+    print("=" * 50)
+    
+    # Initialize analyzer
+    analyzer = FaceDetectionAnalyzer()
+    
+    # Run analysis based on mode
+    if args.mode == 'camera':
+        print(f"Mode: Live camera analysis ({args.duration} seconds)")
+        results = analyzer.analyze_camera_live(args.duration, args.camera)
+    elif args.mode == 'video':
+        if not args.video:
+            print("Error: Video file path required for video mode")
+            print("Use: python script.py --mode video --video /path/to/video.mp4")
+            sys.exit(1)
+        print(f"Mode: Video file analysis")
+        results = analyzer.analyze_video_file(args.video)
+    
+    if not results:
+        print("Analysis failed or no results generated")
+        sys.exit(1)
+    
+    print("\n" + "=" * 50)
+    print("ANALYSIS COMPLETED")
+    print("=" * 50)
+    
+    # Generate and display report
+    report = analyzer.generate_comprehensive_report()
+    print(report)
+    
+    # Save report to file if specified
+    if args.output:
+        try:
+            with open(args.output, 'w') as f:
+                f.write(report)
+            print(f"\nReport saved to: {args.output}")
+        except Exception as e:
+            print(f"Error saving report: {e}")
+    
+    # Export JSON if requested
+    if args.export_json:
+        json_file = analyzer.export_results_json()
+        if json_file:
+            print(f"JSON data exported to: {json_file}")
+    
+    # Summary statistics
+    print("\n" + "=" * 50)
+    print("QUICK SUMMARY")
+    print("=" * 50)
+    stats = analyzer.session_stats
+    print(f"Total Frames Analyzed: {stats['total_frames']:,}")
+    print(f"Face Detection Success Rate: {(stats['faces_detected_frames']/stats['total_frames']*100):.1f}%")
+    print(f"Multiple Face Detection Rate: {(stats['multiple_faces_frames']/stats['total_frames']*100):.1f}%")
+    print(f"Eye Tracking Success Rate: {(stats['eye_tracking_successful_frames']/stats['total_frames']*100):.1f}%")
+    print(f"Average Face Confidence: {stats['average_face_confidence']:.3f}")
+    print(f"Average Attention Score: {stats['average_attention_score']:.3f}")
+    
+    # Recommendations
+    print("\nRECOMMENDations:")
+    face_detection_rate = (stats['faces_detected_frames'] / stats['total_frames']) * 100
+    multiple_face_rate = (stats['multiple_faces_frames'] / stats['total_frames']) * 100
+    
+    if face_detection_rate < 80:
+        print("- Improve camera positioning or lighting for better face detection")
+    if multiple_face_rate > 5:
+        print("- Investigate multiple face detections for security concerns")
+    if stats['average_attention_score'] < 0.6:
+        print("- Consider attention/engagement issues detected")
+    if (stats['eye_tracking_successful_frames']/stats['total_frames']) < 0.7:
+        print("- Optimize setup for better eye tracking performance")
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n\nAnalysis interrupted by user")
+        sys.exit(0)
+    except Exception as e:
+        print(f"\nError: {e}")
+        print("\nTroubleshooting:")
+        print("1. Ensure camera is connected and accessible")
+        print("2. Install required packages: pip install opencv-python mediapipe numpy")
+        print("3. Check video file path and format")
+        print("4. Verify camera permissions")
+        sys.exit(1)
